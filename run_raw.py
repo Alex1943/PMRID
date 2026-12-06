@@ -135,10 +135,68 @@ def forward_tiled(model, raw, tile_size, overlap):
     return result / count
 
 
+def forward_fixed_patches(model, raw, patch_size):
+    """Run exactly training-sized patches and stitch valid regions in place."""
+    if patch_size <= 0 or patch_size % 16:
+        raise ValueError("test patch_size must be positive and divisible by 16")
+    if raw.ndim != 4 or raw.shape[0] != 1 or raw.shape[1] != 4:
+        raise ValueError("Expected one packed RAW image with shape [1, 4, H, W]")
+    _, _, height, width = raw.shape
+    output = torch.empty_like(raw)
+    for top in range(0, height, patch_size):
+        for left in range(0, width, patch_size):
+            valid_h = min(patch_size, height - top)
+            valid_w = min(patch_size, width - left)
+            patch = raw[..., top:top + valid_h, left:left + valid_w]
+            pad_h, pad_w = patch_size - valid_h, patch_size - valid_w
+            if pad_h or pad_w:
+                mode = ("reflect" if pad_h < valid_h and pad_w < valid_w
+                        else "replicate")
+                patch = F.pad(patch, (0, pad_w, 0, pad_h), mode=mode)
+            prediction = model(patch)
+            if prediction.shape != patch.shape:
+                raise ValueError("PMRID output shape differs from the fixed input patch")
+            output[..., top:top + valid_h, left:left + valid_w] = (
+                prediction[..., :valid_h, :valid_w])
+    return output
+
+
 def checkpoint_steps(total, count):
     if count < 1 or total < count:
         raise ValueError("total_iter must be >= save_count >= 1")
     return {(total * i + count - 1) // count for i in range(1, count + 1)}
+
+
+def resolve_test_inference(config, args=None):
+    test_cfg = config["test"]
+    mode = test_cfg.get("inference_mode", "full")
+    tile_size = (args.tile_size if args and args.tile_size is not None
+                 else int(test_cfg.get("tile_size", 0)))
+    overlap = int(test_cfg.get("tile_overlap", 32))
+    if mode not in ("full", "patch", "tile"):
+        raise ValueError("test.inference_mode must be full, patch, or tile")
+    # Retain the old --tile-size behavior for existing full-mode commands.
+    if mode == "full" and tile_size > 0:
+        mode = "tile"
+    if mode == "patch":
+        if tile_size:
+            raise ValueError("test.tile_size and --tile-size must be 0 in patch mode")
+        patch_size = int(config["dataset"]["patch_size"])
+        if patch_size <= 0 or patch_size % 16:
+            raise ValueError("dataset.patch_size must be positive and divisible by 16")
+    else:
+        patch_size = None
+    if mode == "tile" and (tile_size <= 0 or tile_size % 16 or overlap < 0
+                           or tile_size <= overlap):
+        raise ValueError("Tile mode requires tile_size > tile_overlap >= 0 and tile_size divisible by 16")
+    if mode == "full" and tile_size != 0:
+        raise ValueError("Full mode requires tile_size=0")
+    return mode, patch_size, tile_size, overlap
+
+
+def inference_output_name(config, args=None):
+    mode, _, tile_size, overlap = resolve_test_inference(config, args)
+    return "tile%d_ov%d" % (tile_size, overlap) if mode == "tile" else mode
 
 
 def make_dataset(config, split, datasetgen_root, patch_size=0):
@@ -163,7 +221,7 @@ def save_rgb(path, rgb):
 
 @torch.no_grad()
 def evaluate(model, dataset, config, datasetgen_root, device, output_dir,
-             checkpoint=None, args=None):
+             checkpoint=None, args=None, checkpoint_train_experiment=None):
     api = datasetgen_api(datasetgen_root)
     protocol = metric_protocol(config, api)
     if protocol.demosaic == "net" and not os.path.isfile(
@@ -179,14 +237,14 @@ def evaluate(model, dataset, config, datasetgen_root, device, output_dir,
                     else args.save_rgb)
     if interval < 0 or save_max < 0 or (save_enabled and interval < 1):
         raise ValueError("RGB save interval must be positive; max must be nonnegative")
-    tile_size = (args.tile_size if args and args.tile_size is not None
-                 else int(test_cfg.get("tile_size", 0)))
-    overlap = int(test_cfg.get("tile_overlap", 32))
+    inference_mode, patch_size, tile_size, overlap = resolve_test_inference(config, args)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     seen, saved = defaultdict(int), defaultdict(int)
     model.eval()
     started = time.monotonic()
+    print("[test protocol] mode=%s patch_size=%s tile_size=%d" %
+          (inference_mode, patch_size, tile_size), flush=True)
     for index in range(len(dataset)):
         data = dataset[index]
         sample = data["sample"]
@@ -194,7 +252,12 @@ def evaluate(model, dataset, config, datasetgen_root, device, output_dir,
         raw = data["input"].unsqueeze(0).to(device)
         gt = data["gt"].unsqueeze(0).to(device)
         metadata = {key: value.to(device) for key, value in data["metadata"].items()}
-        output = forward_tiled(model, raw, tile_size, overlap)
+        if inference_mode == "patch":
+            output = forward_fixed_patches(model, raw, patch_size)
+        elif inference_mode == "tile":
+            output = forward_tiled(model, raw, tile_size, overlap)
+        else:
+            output = forward_padded(model, raw)
         metrics = protocol.calculate(output, gt, metadata)[0]
         seen[subset] += 1
         rgb_path = None
@@ -215,11 +278,14 @@ def evaluate(model, dataset, config, datasetgen_root, device, output_dir,
                   timedelta(seconds=int(time.monotonic() - started))), flush=True)
     report_config = {"experiment": config["name"], "experiment_note": config["experiment_note"],
                      "checkpoint": str(checkpoint) if checkpoint else None,
+                     "checkpoint_train_experiment": checkpoint_train_experiment or config["name"],
                      "dataset_root": dataset.root, "manifest_sha256": api[8](dataset.manifest_path),
                      "pmrid_git_commit": git_value("rev-parse", "HEAD"),
                      "pmrid_git_branch": git_value("rev-parse", "--abbrev-ref", "HEAD"),
                      "pmrid_git_status": git_value("status", "--short"),
-                     "test_split": "test", "tile_size": tile_size, "tile_overlap": overlap,
+                     "test_split": "test", "inference_mode": inference_mode,
+                     "test_patch_size": patch_size, "tile_size": tile_size,
+                     "tile_overlap": overlap if tile_size else None,
                      "save_rgb": save_enabled, "save_rgb_interval": interval,
                      "save_rgb_max_per_subset": save_max, "saved_rgb_by_subset": dict(saved),
                      "gpu_ids": os.environ.get("CUDA_VISIBLE_DEVICES")}
@@ -234,6 +300,7 @@ def evaluate(model, dataset, config, datasetgen_root, device, output_dir,
 
 def train(args, config, device, distributed, rank, world, datasetgen_root):
     cfg = config["train"]
+    resolve_test_inference(config, args)
     seed_everything(int(cfg["seed"]), rank)
     patch_size = int(config["dataset"]["patch_size"])
     if patch_size % 16:
@@ -327,7 +394,8 @@ def train(args, config, device, distributed, rank, world, datasetgen_root):
                             "scheduler": scheduler.state_dict()}, path)
                 print("[checkpoint] " + str(path), flush=True)
                 evaluate(model, test_data, config, datasetgen_root, device,
-                         output / "test" / ("iter_%07d" % step), path, args)
+                         output / "test" / ("iter_%07d" % step) /
+                         inference_output_name(config, args), path, args)
                 model.train()
             if distributed:
                 dist.barrier()
@@ -339,13 +407,20 @@ def test(args, config, device, datasetgen_root):
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     model = Network().to(device)
     model.load_state_dict(checkpoint["state_dict"], strict=True)
-    if checkpoint.get("config", {}).get("name") != config["name"]:
-        raise ValueError("Checkpoint experiment name disagrees with config")
+    checkpoint_name = checkpoint.get("config", {}).get("name")
+    prior_names = config["test"].get("checkpoint_experiment") or []
+    if isinstance(prior_names, str):
+        prior_names = [prior_names]
+    allowed_names = {config["name"], *prior_names}
+    if checkpoint_name not in allowed_names:
+        raise ValueError("Checkpoint experiment %r is not one of %r" %
+                         (checkpoint_name, sorted(name for name in allowed_names if name)))
     dataset = make_dataset(config, "test", datasetgen_root)
     output = Path(args.output_dir) if args.output_dir else (
-        PROJECT_ROOT / "results" / config["name"] / Path(args.checkpoint).stem)
+        PROJECT_ROOT / "results" / config["name"] / Path(args.checkpoint).stem /
+        inference_output_name(config, args))
     evaluate(model, dataset, config, datasetgen_root, device, output,
-             args.checkpoint, args)
+             args.checkpoint, args, checkpoint_name)
 
 
 def main():

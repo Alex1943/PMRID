@@ -1,5 +1,5 @@
-name: PMRID-v1.0-gt13
-experiment_note: "将原始PMRID四通道PyTorch网络用于DatasetGen 1.3单帧RAW七类退化；保持原网络结构、128 patch和线性HDR输出，采用Bracketing的RAW/16、mu=5000 L1训练视图及正式ISP四项指标；按320万patch预算训练，分八次保存并在manifest测试集评测，检验独立基线表现。"
+name: PMRID-v1.2-testmodes
+experiment_note: "在既有PMRID权重、DatasetGen 1.3测试集、RAW标尺和正式ISP下，测试可在整图、128×128固定patch拼接和原有重叠tile平均三种推理模式间切换；前者为原协议，patch模式对齐训练输入尺寸，tile模式保留原边缘块及重叠规则。训练配置保持原320万patch预算和八次保存评测，用于分别比较推理协议影响。"
 
 dataset:
   manifest: manifest.csv
@@ -32,9 +32,11 @@ metrics:
   metric_max: 65535.0
 
 test:
+  inference_mode: patch  # full: 整图；patch: 固定训练patch拼接；tile: 原重叠分块平均
+  checkpoint_experiment: [PMRID-v1.0-gt13, PMRID-v1.1-infermode]
   print_freq: 50
-  tile_size: 0
-  tile_overlap: 32
+  tile_size: 0       # tile模式改为正数，如128；full/patch保持0
+  tile_overlap: 32   # 仅tile模式生效，须小于tile_size
   save_rgb: true
   save_rgb_interval: 30
   save_rgb_max: 30
